@@ -547,11 +547,15 @@ func baseRetryPolicy(resp *http.Response, err error) (bool, error) {
 //
 // It also tries to parse Retry-After response header when a http.StatusTooManyRequests
 // (HTTP Code 429) is found in the resp parameter. Hence it will return the number of
-// seconds the server states it may be ready to process more requests from this client.
+// seconds the server states it may be ready to process more requests from this client,
+// capped at the maximum duration, which is the longest Client.Do is willing to wait for.
 func DefaultBackoff(min, max time.Duration, attemptNum int, resp *http.Response) time.Duration {
 	if resp != nil {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			if sleep, ok := parseRetryAfterHeader(resp.Header["Retry-After"]); ok {
+				if sleep > max {
+					return max
+				}
 				return sleep
 			}
 		}
@@ -763,14 +767,14 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 			break
 		}
 
-		// We're going to retry, consume any response to reuse the connection.
-		if doErr == nil {
-			c.drainBody(resp.Body)
-		}
-
 		wait := c.Backoff(c.RetryWaitMin, c.RetryWaitMax, i, resp)
 		if wait > c.RetryWaitMax { // If the server wants us to wait longer than we are allowed, give up.
 			break
+		}
+
+		// We're going to retry, consume any response to reuse the connection.
+		if doErr == nil {
+			c.drainBody(resp.Body)
 		}
 		if logger != nil {
 			desc := fmt.Sprintf("%s %s", req.Method, redactURL(req.URL))
