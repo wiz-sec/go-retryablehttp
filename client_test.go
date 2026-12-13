@@ -1438,3 +1438,29 @@ func serveFailOnceServer() *httptest.Server {
 		atomic.AddInt32(&retries, 1)
 	}))
 }
+
+func TestUrlQueryParamsAreRedactedFromErrors(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	ts.Close()
+
+	logBuffer := &bytes.Buffer{}
+	client := NewClient()
+	client.Logger = log.New(logBuffer, "", log.LstdFlags)
+	client.RetryMax = 1
+	client.RetryWaitMin = time.Millisecond
+	client.RetryWaitMax = time.Millisecond
+
+	_, err := client.Get(ts.URL + "/path?X-Amz-Signature=SECRET")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("error contains SECRET that should have been redacted: %s", err)
+	}
+	if !strings.Contains(err.Error(), ts.URL+"/path") {
+		t.Fatalf("error should keep the URL without its query: %s", err)
+	}
+	if logs := logBuffer.String(); strings.Contains(logs, "SECRET") {
+		t.Fatalf("log contains SECRET that should have been redacted: %s", logs)
+	}
+}
