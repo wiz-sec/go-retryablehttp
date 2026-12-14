@@ -897,6 +897,69 @@ func TestClient_DefaultBackoff(t *testing.T) {
 	}
 }
 
+// A Retry-After longer than the maximum wait is capped at it, so Client.Do retries rather
+// than abandoning the request.
+func TestDefaultBackoff_ClampsLongRetryAfter(t *testing.T) {
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("http_%d", code), func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: code,
+				Header:     http.Header{"Retry-After": []string{"2"}},
+			}
+			if got := DefaultBackoff(time.Second, 30*time.Second, 1, resp); got != 2*time.Second {
+				t.Fatalf("expected the Retry-After of 2s to be honoured, got: %v", got)
+			}
+			if got := DefaultBackoff(time.Second, time.Second, 1, resp); got != time.Second {
+				t.Fatalf("expected a Retry-After above the maximum to be capped at %v, got: %v", time.Second, got)
+			}
+		})
+	}
+}
+
+// Client.Do still gives up when a Backoff asks for longer than the maximum wait. The response
+// handed to ErrorHandler must carry a readable body, as it does when the retries are exhausted.
+func TestClient_Do_GiveUpOnLongBackoffKeepsBody(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "test_503_body", http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+
+	client := NewClient()
+	client.Logger = nil
+	client.RetryWaitMin = 10 * time.Millisecond
+	client.RetryWaitMax = 50 * time.Millisecond
+	client.Backoff = func(_, _ time.Duration, _ int, _ *http.Response) time.Duration {
+		return 2 * time.Second
+	}
+
+	var numTries int
+	var body []byte
+	var readErr error
+	client.ErrorHandler = func(resp *http.Response, _ error, tries int) (*http.Response, error) {
+		numTries = tries
+		defer resp.Body.Close()
+		body, readErr = io.ReadAll(resp.Body)
+		return resp, nil
+	}
+
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected status %d, got: %d", http.StatusServiceUnavailable, resp.StatusCode)
+	}
+	if numTries != 1 {
+		t.Fatalf("expected to give up after 1 attempt, got: %d", numTries)
+	}
+	if readErr != nil {
+		t.Fatalf("expected a readable body, got: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(body)); got != "test_503_body" {
+		t.Fatalf("expected body %q, got: %q", "test_503_body", got)
+	}
+}
+
 func TestClient_DefaultRetryPolicy_TLS(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
